@@ -13,7 +13,8 @@ from functools import partial
 
 import torch
 import torch.nn as nn
-
+import torch.nn.functional
+import math
 from timm.models.vision_transformer import PatchEmbed, Block
 
 from util.pos_embed import get_2d_sincos_pos_embed
@@ -147,7 +148,7 @@ class MaskedAutoencoderViT(nn.Module):
 
         return x_masked, mask, ids_restore
 
-    def forward_encoder(self, x, mask_ratio):
+    def forward_encoder(self, x, mask_ratio, return_all_layers = False, given_mask=None):
         # embed patches
         x = self.patch_embed(x)
 
@@ -155,19 +156,29 @@ class MaskedAutoencoderViT(nn.Module):
         x = x + self.pos_embed[:, 1:, :]
 
         # masking: length -> length * mask_ratio
-        x, mask, ids_restore = self.random_masking(x, mask_ratio)
+        if given_mask is None:
+            x, mask, ids_restore = self.random_masking(x, mask_ratio)
+        else:
+            x, mask, ids_restore = self.apply_given_mask(x, given_mask)
 
+        
         # append cls token
         cls_token = self.cls_token + self.pos_embed[:, :1, :]
         cls_tokens = cls_token.expand(x.shape[0], -1, -1)
         x = torch.cat((cls_tokens, x), dim=1)
 
+    
+        all_features = []
         # apply Transformer blocks
         for blk in self.blocks:
             x = blk(x)
+            all_features.append(x)
         x = self.norm(x)
 
-        return x, mask, ids_restore
+        if return_all_layers:
+            return all_features, mask, ids_restore
+        else:
+            return x, mask, ids_restore
 
     def forward_decoder(self, x, ids_restore):
         # embed tokens
@@ -213,10 +224,68 @@ class MaskedAutoencoderViT(nn.Module):
         loss = (loss * mask).sum() / mask.sum()  # mean loss on removed patches
         return loss
 
-    def forward(self, imgs, mask_ratio=0.75):
-        latent, mask, ids_restore = self.forward_encoder(imgs, mask_ratio)
-        pred = self.forward_decoder(latent, ids_restore)  # [N, L, p*p*3]
-        loss = self.forward_loss(imgs, pred, mask)
+    
+    def get_loss_weights(self, current_epoch, max_epoch=100, start_pixel=1.0, end_pixel=0.5, start_latent=0.0, max_latent=1.0, latent_warmup=0.25):
+
+        progress = current_epoch / max_epoch
+
+        # pixel loss 基本保持不变（或者衰减）
+        pixel_w = end_pixel + (start_pixel - end_pixel) * (1 - progress)  
+
+        # latent loss 线性 warmup
+        warmup_progress = min(1.0, progress / latent_warmup)
+        latent_w = start_latent + (max_latent - start_latent) * warmup_progress
+
+        return latent_w, pixel_w
+    
+    def apply_given_mask(self, x, given_mask):
+        B, L, D = x.shape
+        assert given_mask.shape == (B, L), f"Mask shape mismatch: {given_mask.shape} vs {(B,L)}"
+
+        keep_indices = (~given_mask.bool()).nonzero(as_tuple=False)
+        mask_indices = (given_mask.bool()).nonzero(as_tuple=False)
+
+        len_keep = int((~given_mask.bool()).sum(1).max().item())
+        len_mask = int(given_mask.sum(1).max().item())
+
+        keep_pad = torch.full((B*len_keep - keep_indices.shape[0], 2), L, device=x.device, dtype=torch.long)
+        keep_indices = torch.cat([keep_indices, keep_pad], dim=0)
+        keep_indices = keep_indices.view(B, len_keep, 2)
+
+        mask_pad = torch.full((B*len_mask - mask_indices.shape[0], 2), L, device=x.device, dtype=torch.long)
+        mask_indices = torch.cat([mask_indices, mask_pad], dim=0)
+        mask_indices = mask_indices.view(B, len_mask, 2)
+        ids_shuffle = torch.cat([keep_indices[:,:,1], mask_indices[:,:,1]], dim=1)  # [B, L]
+        ids_restore = torch.argsort(ids_shuffle, dim=1)
+
+        x_shuffle = torch.gather(x, dim=1, index=ids_shuffle.unsqueeze(-1).expand(-1, -1, D))
+        x_masked = x_shuffle[:, :len_keep, :]
+
+        return x_masked, given_mask, ids_restore
+    
+    
+    def forward(self, imgs, mask_ratio=0.75, target_latent=None, epoch = 50, given_mask = None):
+        
+        latent, mask, ids_restore = self.forward_encoder(imgs, mask_ratio, given_mask=given_mask)
+
+        # ============ Pixel Reconstruction ============ #
+        pred_pixels = self.forward_decoder(latent, ids_restore)  # [B, L, p*p*3]
+        pixel_loss = self.forward_loss(imgs, pred_pixels, mask)
+
+        if target_latent is None:
+            loss = pixel_loss
+            pred = pred_pixels
+        else:
+
+            latent = torch.nn.functional.normalize(latent, dim=-1)
+            target_latent = torch.nn.functional.normalize(target_latent, dim=-1)
+            latent_loss = torch.nn.functional.mse_loss(latent, target_latent)
+
+
+            latent_w, pixel_w = self.get_loss_weights(epoch)
+            loss = latent_w * latent_loss + pixel_w * pixel_loss
+            pred = (pred_pixels, latent)
+
         return loss, pred, mask
 
 
@@ -243,8 +312,15 @@ def mae_vit_huge_patch14_dec512d8b(**kwargs):
         mlp_ratio=4, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
     return model
 
+def mae_vit_cifar_patch4_dec512d8b(**kwargs):
+    model = MaskedAutoencoderViT(
+        img_size = 32, patch_size=4, embed_dim=256, depth=12, num_heads=8,
+        decoder_embed_dim=512, decoder_depth=8, decoder_num_heads=16,
+        mlp_ratio=4, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+    return model
 
 # set recommended archs
 mae_vit_base_patch16 = mae_vit_base_patch16_dec512d8b  # decoder: 512 dim, 8 blocks
 mae_vit_large_patch16 = mae_vit_large_patch16_dec512d8b  # decoder: 512 dim, 8 blocks
 mae_vit_huge_patch14 = mae_vit_huge_patch14_dec512d8b  # decoder: 512 dim, 8 blocks
+mae_vit_cifar_patch4 = mae_vit_cifar_patch4_dec512d8b

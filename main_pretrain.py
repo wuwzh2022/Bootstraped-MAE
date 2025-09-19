@@ -15,6 +15,14 @@ import numpy as np
 import os
 import time
 from pathlib import Path
+import collections.abc
+import sys
+import types
+
+# monkey patch torch._six
+torch_six = types.ModuleType("torch._six")
+torch_six.container_abcs = collections.abc
+sys.modules["torch._six"] = torch_six
 
 import torch
 import torch.backends.cudnn as cudnn
@@ -124,7 +132,8 @@ def main(args):
             transforms.RandomResizedCrop(args.input_size, scale=(0.2, 1.0), interpolation=3),  # 3 is bicubic
             transforms.RandomHorizontalFlip(),
             transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
+            transforms.Normalize(mean=[0.4914, 0.4822, 0.4465],
+                         std=[0.2470, 0.2435, 0.2616])])
     dataset_train = datasets.ImageFolder(os.path.join(args.data_path, 'train'), transform=transform_train)
     print(dataset_train)
 
